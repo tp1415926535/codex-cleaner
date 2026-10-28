@@ -10,13 +10,15 @@ from unittest.mock import patch
 
 from cleaner.files import FileCleanup
 from cleaner.runtimes import EXECUTABLES, audit_runtimes, config_references, fingerprint
-from cleaner.desktop import desktop_sources
+from cleaner.desktop import desktop_sources, resolve_desktop
 
 
 class RuntimeCleanupTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(); self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        user = patch('cleaner.runtimes.Path.home', return_value=self.root)
+        user.start(); self.addCleanup(user.stop)
         self.home = self.root / '.codex'; self.home.mkdir()
         self.local = self.root / 'Local'
         self.runtime = self.local / 'OpenAI/Codex'
@@ -217,3 +219,105 @@ class RuntimeCleanupTests(unittest.TestCase):
         targets = [target for source in audit.call_args.args[1].values() for target in source['targets']]
         self.assertEqual(targets, ['bin/codex.exe'])
         self.assertTrue(other.exists())
+
+
+class PrimaryRuntimeCleanupTests(unittest.TestCase):
+    file = RuntimeCleanupTests.file
+    entry = RuntimeCleanupTests.entry
+    execute = RuntimeCleanupTests.execute
+
+    def setUp(self):
+        RuntimeCleanupTests.setUp(self)
+        self.cache = self.root / '.cache/codex-runtimes'
+        self.primary = self.cache / 'codex-primary-runtime'
+        self.file(self.primary / 'runtime.json', '{"bundleVersion":"26.1020.11618"}')
+        self.file(self.primary / 'dependencies/node/bin/node.exe')
+        self.previous = self.cache / 'codex-primary-runtime.previous-2ca63a05-ea39-431b-bd4a-9b8553649e27'
+        self.file(self.previous / 'dependencies/python/python.exe')
+        self.installation = self.cache / 'codex-runtime-install-e2iYB9'
+        self.file(self.installation / 'payload/node/bin/node.exe')
+        self.file(self.installation / 'node-runtime.tar.gz')
+        (self.installation / 'payload/empty/nested').mkdir(parents=True)
+        self.age(self.previous)
+        self.age(self.installation)
+
+    def age(self, path, days=100):
+        stamp = time.time() - days * 86400
+        for child in [*path.rglob('*'), path]: os.utime(child, (stamp, stamp))
+
+    def test_cache_discovery_retains_current_and_only_lists_known_names(self):
+        private = self.file(self.cache / 'keep-private/data.txt')
+        self.file(self.cache / 'codex-runtime-install-invalid/data.txt')
+        sources = desktop_sources(self.home)
+        source = next(source for source in sources.values() if source.get('layout') == 'primary-cache')
+        self.assertEqual(set(source['targets']), {self.primary.name, self.previous.name, self.installation.name})
+        self.assertEqual(self.entry(self.primary)['reason'], 'runtime_current')
+        for path in (self.previous, self.installation):
+            entry = self.entry(path)
+            self.assertTrue(entry['allowed'], entry)
+            self.assertFalse(entry['recommended'])
+            self.assertEqual(entry['reason'], 'runtime_residue')
+            self.assertIn('current runtime installed', entry['checks'])
+        self.assertTrue(private.exists())
+        key = next(key for key, source in sources.items() if source.get('layout') == 'primary-cache')
+        for target in ('../keep-private', 'keep-private', self.previous.name + '/../' + self.primary.name):
+            with self.assertRaises(ValueError): resolve_desktop(self.home, f'desktop-app/{key}/{target}')
+
+    def test_cache_references_and_incomplete_audits_block_cleanup(self):
+        for source in ('configuration', 'process arguments', 'scheduled task'):
+            self.inventory['references'] = [{'source': source, 'value': str(self.previous / 'dependencies/python/python.exe')}]
+            self.assertEqual(self.entry(self.previous)['reason'], 'runtime_referenced')
+        self.inventory['references'] = []
+        self.inventory['paths'] = [str(self.installation / 'payload/node/bin')]
+        self.assertEqual(self.entry(self.installation)['reason'], 'runtime_referenced')
+        self.inventory['paths'] = []
+        self.inventory['processes'] = [{'Name': 'python.exe', 'ExecutablePath': None}]
+        self.assertEqual(self.entry(self.previous)['reason'], 'runtime_unknown')
+        self.inventory['processes'] = []
+        self.inventory['complete'] = False
+        self.assertEqual(self.entry(self.installation)['reason'], 'runtime_unknown')
+
+    def test_cache_directory_age_respects_selected_retention(self):
+        # Archives/extracted files can be older than a newly created staging folder.
+        os.utime(self.installation, None)
+        self.assertEqual(self.entry(self.installation)['reason'], 'recent')
+        self.age(self.installation, days=15)
+        self.assertTrue(self.entry(self.installation)['allowed'])
+        for days in (30, 90):
+            entry = next(entry for entry in self.service.inspect(days)['entries'] if entry['path'] == str(self.installation))
+            self.assertEqual(entry['reason'], 'recent')
+        self.age(self.installation)
+        os.utime(self.installation / 'payload', None)
+        self.assertEqual(self.entry(self.installation)['reason'], 'recent')
+
+    def test_cache_unknown_layout_and_missing_current_manifest_are_retained(self):
+        private = self.file(self.previous / 'private.txt')
+        self.age(self.previous)
+        self.assertEqual(self.entry(self.previous)['reason'], 'runtime_unverified')
+        private.unlink()
+        (self.primary / 'runtime.json').unlink()
+        self.assertEqual(self.entry(self.previous)['reason'], 'runtime_unverified')
+        self.assertEqual(self.entry(self.installation)['reason'], 'runtime_unverified')
+
+    def test_cache_rechecks_new_references_before_deletion(self):
+        plan = self.service.plan([self.entry(self.installation)['id']])
+        self.inventory['references'] = [{'source': 'process', 'value': str(self.installation / 'payload/node/bin/node.exe')}]
+        result = self.execute(plan)
+        self.assertTrue(result['error'])
+        self.assertEqual(result['results'], [])
+        self.assertTrue((self.installation / 'node-runtime.tar.gz').exists())
+
+    def test_cache_deletion_only_removes_selected_residue_and_empty_directories(self):
+        result = self.execute(self.service.plan([self.entry(self.installation)['id']]))
+        self.assertFalse(result['error'], result)
+        self.assertTrue(all(item['status'] == 'success' for item in result['results']))
+        self.assertFalse(self.installation.exists())
+        self.assertTrue((self.primary / 'runtime.json').exists())
+        self.assertTrue((self.previous / 'dependencies/python/python.exe').exists())
+        self.assertTrue(self.cache.exists())
+
+    def test_cache_hardlinks_and_linked_roots_remain_protected(self):
+        os.link(self.installation / 'node-runtime.tar.gz', self.root / 'archive-alias')
+        self.assertEqual(self.entry(self.installation)['reason'], 'unsafe')
+        with patch('cleaner.desktop.unlinked', return_value=False):
+            self.assertFalse(desktop_sources(self.home))

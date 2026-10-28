@@ -65,7 +65,7 @@ function problemCell(r){
   if(r.is_current||r.state?.includes('当前会话'))add('当前会话','当前会话受保护，不能删除。');
   else if(r.activity?.code==='busy')add('占用中',r.activity.reason);
   else if(r.activity?.code==='unknown')add('状态未确认',r.activity.reason);
-  if(r.kind==='unknown')add('来源未知','无法确认该记录的来源，暂不允许删除。');
+  if(r.kind==='unknown')add('来源未知','未识别的来源类型；通过占用、文件归属和路径检查后可手动删除。');
   for(const issue of r.issues||[]){
     let label='文件异常';
     if(issue.startsWith('文件缺失'))label='文件缺失';

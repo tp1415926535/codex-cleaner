@@ -158,6 +158,8 @@ Visualizations, generated images, attachments, plans, and configuration backups 
 
 The top navigation has **Sessions / Database maintenance / File cleanup**. Selections are saved per data directory and restored across tab changes and reloads. Session selections are reconciled only after a complete scan.
 
+File cleanup also covers `.cache\codex-runtimes` in the user profile. The current `codex-primary-runtime` is retained; known `.previous-UUID` backups and `codex-runtime-install-*` installation residue can be selected manually and are never recommended automatically. A current environment with valid version metadata must exist, reference checks must pass, and both directories and files must be older than the selected 7/30/90-day retention period. Unknown layouts, links, occupied files and incomplete checks are protected. Planning and execution repeat the checks; only selected items and their emptied directories are removed. Other `.cache` contents are outside the scan scope.
+
 ### Why can the deletion plan show a different size from the list?
 
 A session row includes the file sizes of children known to the official session relationship data. Additional attached relationships recovered from log headers may not belong to the same official deletion scope. Selecting a parent also selects those attached records for the plan, so use the deletion plan as the final scope of the operation.
@@ -169,6 +171,8 @@ Session storage figures represent the logical sizes of JSONL files with confirme
 These are findings such as missing files, read failures, unexpected paths, or uncertain ownership. Click **Scan issues** in the status bar to inspect them. Use **Recheck files** in that window when you need another scan. The issue count is neither a count of files ready for deletion nor an estimate of reclaimable space.
 
 ### Why are some records blocked from deletion?
+
+A record with an unknown source type may still be deleted manually after activity, file ownership and path checks pass.
 
 A session may be in use by Codex, CLI deletion capability or session lock verification may have failed, permissions may be insufficient, or file ownership may be uncertain. Check the CLI status at the top, connection details in Settings, the deletion plan, or the execution result for the specific reason. The tool does not bypass these checks to delete files directly.
 

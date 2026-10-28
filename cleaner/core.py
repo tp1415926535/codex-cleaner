@@ -540,7 +540,6 @@ class Store:
             activity = self.activity_for(sid)
             if activity['reason']: blockers.append(activity['reason'])
             if sid in self.current: blockers.append('当前会话永久受保护，不能由本工具删除')
-            if row['kind'] == 'unknown': blockers.append('无法判断是否为用户会话')
             entries.append({'id': sid, 'title': row['title'], 'files': row['files'],
                             'missing_files': list(row['missing_files']),
                             'warnings': ['文件已缺失，仅清理残留记录；缺失文件不计入释放空间：' + p for p in row['missing_files']],
@@ -604,7 +603,7 @@ class Store:
                 if reason: raise ValueError(reason)
                 if sid in self.current or sid not in current_rows: raise ValueError('会话状态已变更')
                 latest = fresh.rows.get(sid)
-                if not latest or self.blocking_issues(latest) or latest['kind'] == 'unknown': raise ValueError('归属或元信息已变化，请刷新')
+                if not latest or self.blocking_issues(latest): raise ValueError('归属或元信息已变化，请刷新')
                 if latest['files'] != entry['files']: raise ValueError('关联文件发生变化，请刷新后重新确认')
                 if latest['missing_files'] != entry['missing_files']: raise ValueError('缺失文件状态已变化，请刷新后重新确认')
                 if current_rows[sid]['rollout_path'] != self.rows[sid]['rollout_path']: raise ValueError('会话路径已改变，请刷新')

@@ -16,6 +16,8 @@ class DesktopCleanupTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        user = patch('cleaner.runtimes.Path.home', return_value=self.root)
+        user.start(); self.addCleanup(user.stop)
         self.home = self.root / '.codex'; self.home.mkdir()
         self.local = self.root / 'Local'
         self.roaming = self.root / 'Roaming'

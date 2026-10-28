@@ -5,10 +5,62 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 
 EXECUTABLES = ('codex.exe', 'codex-code-mode-host.exe', 'codex-windows-sandbox-setup.exe',
                'codex-command-runner.exe', 'node.exe', 'node_repl.exe', 'rg.exe')
 HASH = re.compile(r'[0-9a-f]{16}')
+PRIMARY = 'codex-primary-runtime'
+PREVIOUS = re.compile(re.escape(PRIMARY) + r'\.previous-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
+INSTALL = re.compile(r'codex-runtime-install-[A-Za-z0-9]{6}')
+
+
+def primary_runtime_sources(home):
+    """Include the user runtime cache, without exposing arbitrary ~/.cache data."""
+    from .desktop import unlinked
+    root = Path.home() / '.cache/codex-runtimes'
+    if not root.is_dir() or not unlinked(root): return {}
+    root = root.resolve()
+    if root == home or root.is_relative_to(home) or home.is_relative_to(root): return {}
+    try:
+        targets = sorted(child.name for child in root.iterdir() if child.is_dir() and unlinked(child)
+                         and (child.name == PRIMARY or PREVIOUS.fullmatch(child.name) or INSTALL.fullmatch(child.name)))
+    except OSError: return {}
+    if not targets: return {}
+    key = hashlib.sha256(os.path.normcase(str(root)).encode('utf-8')).hexdigest()[:20]
+    return {key: {'root': root, 'kind': 'runtime', 'layout': 'primary-cache',
+                  'installation': 'codex-runtimes', 'targets': targets}}
+
+
+def primary_runtime_check(root, target, files, cutoff):
+    """Retain the live environment and reject unrecognized backup/install layouts."""
+    from .desktop import unlinked
+    if target == PRIMARY: return 'runtime_current'
+    current = root / PRIMARY
+    if not unlinked(current) or not unlinked(current / 'runtime.json'): return 'runtime_unverified'
+    try:
+        metadata = current / 'runtime.json'
+        if metadata.stat().st_size > 1024 * 1024: return 'runtime_unverified'
+        data = json.loads(metadata.read_text(encoding='utf-8'))
+        if (not isinstance(data, dict) or not data.get('bundleVersion')
+                or not (current / 'dependencies').is_dir()
+                or not unlinked(current / 'dependencies')): return 'runtime_unverified'
+        children = {child.name: child for child in (root / target).iterdir()}
+        if PREVIOUS.fullmatch(target):
+            if not children.keys() <= {'dependencies', 'plugins', 'runtime.json'}: return 'runtime_unverified'
+            if not any(child.is_dir() for name, child in children.items() if name in ('dependencies', 'plugins')):
+                return 'runtime_unverified'
+        elif INSTALL.fullmatch(target):
+            if not children.keys() <= {'payload', 'node-runtime.tar.gz', 'node-runtime.tar.xz'}: return 'runtime_unverified'
+            if any(not child.is_dir() if name == 'payload' else not child.is_file() for name, child in children.items()):
+                return 'runtime_unverified'
+        else: return 'runtime_unverified'
+        # Extracted files may preserve old archive timestamps. Directory writes
+        # must also age out before a newly created download/backup is eligible.
+        if max(path.stat().st_mtime for path in [root / target, *files]) >= cutoff:
+            return 'recent'
+    except (OSError, ValueError): return 'runtime_unverified'
+    return ''
 
 
 def runtime_sources(home, roots):
@@ -145,7 +197,7 @@ def config_references(home):
     return references, complete
 
 
-def audit_runtimes(home, sources, cli):
+def audit_runtimes(home, sources, cli, days=7):
     runtime_sources = {key: source for key, source in sources.items() if source['kind'] == 'runtime'}
     if not runtime_sources: return {}
     inventory = system_inventory()
@@ -158,7 +210,8 @@ def audit_runtimes(home, sources, cli):
         references.append({'source': 'process', 'value': process.get('ExecutablePath') or ''})
         references.append({'source': 'process arguments', 'value': process.get('CommandLine') or ''})
     local = Path(os.environ.get('LOCALAPPDATA', '')) / 'OpenAI/Codex'
-    replacements = installed_replacements(inventory, local) if complete else {}
+    replacements = installed_replacements(inventory, local) if complete and any(
+        source.get('layout') != 'primary-cache' for source in runtime_sources.values()) else {}
     results = {}
     for key, source in runtime_sources.items():
         for target in source['targets']:
@@ -166,11 +219,18 @@ def audit_runtimes(home, sources, cli):
             evidence = []
             problem = ''
             try:
-                files = list(path.rglob('*')) if path.is_dir() else [path]
-                executables = [file for file in files if file.is_file() and file.name in EXECUTABLES]
-                if target.startswith('bin/') and path.is_dir() and any(file.name not in EXECUTABLES for file in files):
+                primary = source.get('layout') == 'primary-cache'
+                files = [] if primary and target == PRIMARY else list(path.rglob('*')) if path.is_dir() else [path]
+                executables = [] if primary else [file for file in files if file.is_file() and file.name in EXECUTABLES]
+                if primary:
+                    problem = primary_runtime_check(source['root'], target, files, time.time() - days * 86400)
+                elif target.startswith('bin/') and path.is_dir() and any(file.name not in EXECUTABLES for file in files):
                     problem = 'runtime_unverified'
-                if not executables: problem = 'runtime_unverified'
+                if not primary and not executables: problem = 'runtime_unverified'
+                if primary and any(not p.get('ExecutablePath') and (p.get('Name') or '').casefold() in
+                                   ('node.exe', 'node_repl.exe', 'python.exe', 'python3.exe', 'uv.exe', 'codex.exe')
+                                   for p in inventory.get('processes', [])) and not problem:
+                    problem = 'runtime_unknown'
                 for file in executables:
                     successors = replacements.get(file.name, [])
                     if any(normalized(file) == normalized(successor) for successor in successors): problem = 'runtime_current'
@@ -195,7 +255,9 @@ def audit_runtimes(home, sources, cli):
                         evidence.append(reference['source'])
                 if evidence and problem != 'runtime_current': problem = 'runtime_referenced'
                 if not complete: problem = 'runtime_unknown'
-                if not problem: evidence = ['processes', 'PATH', 'startup', 'tasks', 'services', 'shortcuts', 'configuration', 'verified replacement']
+                if not problem:
+                    evidence = ['processes', 'PATH', 'startup', 'tasks', 'services', 'shortcuts', 'configuration',
+                                'current runtime installed' if primary else 'verified replacement']
             except (OSError, ValueError):
                 problem = 'runtime_unknown'
             results[(key, target)] = {'reason': problem, 'checks': sorted(set(evidence))}

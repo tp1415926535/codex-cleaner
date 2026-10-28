@@ -177,7 +177,28 @@ class Fixture(unittest.TestCase):
         self.assertEqual(self.store.rows[b]['kind'], 'internal')
         self.assertEqual(self.store.rows[c]['title'], '用户重命名')
         self.assertEqual(self.store.rows[d]['kind'], 'unknown')
-        self.assertFalse(self.store.plan([d])['allowed'])
+        self.assertTrue(self.store.plan([d])['allowed'])
+
+    def test_unknown_source_can_be_deleted_through_official_cli(self):
+        sid, path = self.row(source='new-client', kind='new-type')
+        self.scan()
+        self.store.runner = self.mock_delete('success')
+        result = self.store.delete(self.store.plan([sid])['token'])['results'][0]
+        self.assertEqual(result['status'], '成功')
+        self.assertFalse(path.exists())
+
+    def test_unknown_source_still_requires_activity_and_ownership_checks(self):
+        sid, path = self.row(source='new-client', kind='new-type')
+        self.scan()
+        self.store.current.add(sid)
+        self.assertFalse(self.store.plan([sid])['allowed'])
+        self.store.current.clear()
+        self.store.guard = lambda: '会话占用中'
+        self.assertFalse(self.store.plan([sid])['allowed'])
+        self.store.guard = lambda: ''
+        self.row(path=path)
+        self.scan()
+        self.assertFalse(self.store.plan([sid])['allowed'])
 
     def test_multiple_uuid_and_parent_not_owner(self):
         a, p = self.row()

@@ -143,8 +143,9 @@ def desktop_sources(home):
         if not targets: continue
         key = hashlib.sha256(os.path.normcase(str(root)).encode('utf-8')).hexdigest()[:20]
         sources[key] = {'root': root, 'kind': kind, 'installation': installation, 'targets': sorted(set(targets))}
-    from .runtimes import runtime_sources
+    from .runtimes import runtime_sources, primary_runtime_sources
     sources.update(runtime_sources(home, runtimes))
+    sources.update(primary_runtime_sources(home))
     return sources
 
 

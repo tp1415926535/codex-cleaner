@@ -402,7 +402,7 @@ class FileCleanup:
                              if PREFIX + key + '/' + target in selected]}
                              for key, source in sources.items() if source['kind'] == 'runtime'}
             audit_sources = {key: source for key, source in audit_sources.items() if source['targets']}
-        runtimes = audit_runtimes(home, audit_sources, self.store.cli) if runtime_checks else {}
+        runtimes = audit_runtimes(home, audit_sources, self.store.cli, days=days) if runtime_checks else {}
         cache_state = desktop_running() if any(source['kind'] == 'cache' for source in sources.values()) else False
         for key, source in sources.items():
             prefix = PREFIX + key + '/'
@@ -413,7 +413,8 @@ class FileCleanup:
             elif source['kind'] == 'runtime':
                 for target in source['targets']:
                     check = runtimes.get((key, target), {'reason': 'runtime_unknown', 'checks': []})
-                    add(prefix + target, 'runtime_unused', source=source, blocked=check['reason'])
+                    add(prefix + target, 'runtime_residue' if source.get('layout') == 'primary-cache' else 'runtime_unused',
+                        source=source, blocked=check['reason'])
                     if entries and entries[-1]['id'] == prefix + target:
                         entries[-1]['checks'] = check['checks']
             else:
@@ -666,15 +667,24 @@ class FileCleanup:
                                  'bytes': self.progress['bytes'] + result['bytes'], 'results': published_results}
             # Remove only now-empty task/staging directories; never recursively delete a directory.
             for relative in sorted(plan['ids'], key=len, reverse=True):
-                # Desktop profiles retain their directory structure for Chromium and log writers.
-                if relative.startswith(PREFIX): continue
                 try:
-                    target = safe_path(home, relative)
+                    base, actual = home, relative
+                    if relative.startswith(PREFIX):
+                        source, actual = resolve_desktop(home, relative)
+                        # Keep desktop profiles; remove only selected runtime directories.
+                        if source['kind'] != 'runtime': continue
+                        base = source['root']
+                    target = safe_path(base, actual)
                     if target.is_dir():
-                        directories = {parent for name in plan['manifest'] for parent in (home / name).parents
+                        directories = {parent for name in plan['manifest']
+                                       if name == relative or name.startswith(relative + '/')
+                                       for parent in (base / (name.split('/', 2)[2] if relative.startswith(PREFIX) else name)).parents
                                        if parent == target or target in parent.parents}
+                        if relative.startswith(PREFIX):
+                            # Failed downloads also leave empty payload subdirectories.
+                            directories.update(folder for folder in target.rglob('*') if folder.is_dir())
                         for folder in sorted(directories, key=lambda p: len(p.parts), reverse=True):
-                            try: safe_path(home, folder.relative_to(home).as_posix()).rmdir()
+                            try: safe_path(base, folder.relative_to(base).as_posix()).rmdir()
                             except (OSError, ValueError): pass
                 except (OSError, ValueError): pass
         except Exception as error:
