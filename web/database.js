@@ -2,7 +2,9 @@
 (()=>{
  let report=null,plan=null,observed=false,starting=false,reportHome='',inspecting=false;
  const dialog=$('databaseWorkspace');
- const description={'thread_history_1.sqlite':'db_history','logs_2.sqlite':'db_logs','state_5.sqlite':'db_state'};
+ const description={'thread_history_1.sqlite':'db_history','logs_2.sqlite':'db_logs','state_5.sqlite':'db_state',
+  '.codex-global-state.sqlite':'db_global','queue_1.sqlite':'db_queue','turn_metadata_1.sqlite':'db_turn',
+  'memories_1.sqlite':'db_memories','goals_1.sqlite':'db_goals','sqlite/codex-thread-summaries-dev.db':'db_summaries'};
  const errors=createErrorReporter($('dbError'),detail=>msg('db_error',{detail}));
  function invalidate(){plan=null;$('dbPlan').hidden=true;$('dbExecute').hidden=true;$('dbReview').hidden=false;}
  function save(){if(!reportHome)return;try{localStorage.setItem('cleaner.database:'+reportHome,JSON.stringify({names:[...dialog.querySelectorAll('#dbTable input:checked')].map(input=>input.value),days:$('dbLogDays').value}));}catch{}}
@@ -28,9 +30,9 @@
    head.append(tr);table.append(head);const body=element('tbody');
    for(const db of report.databases){
     const row=element('tr'),checkCell=element('td'),check=element('input');check.type='checkbox';check.value=db.name;
-    check.dataset.invalid=String(!db.exists||!!db.error);check.disabled=check.dataset.invalid==='true';check.checked=!check.disabled&&(!saved||saved.names.includes(db.name));
+    check.dataset.invalid=String(!db.exists||!!db.error);check.disabled=check.dataset.invalid==='true';check.checked=!check.disabled&&(saved?saved.names.includes(db.name):!db.optional);
     I18N.attribute(check,'aria-label',msg('db_select',{name:db.name}));check.onchange=()=>{invalidate();save();};checkCell.append(check);
-    const name=element('td');name.append(content('b',db.name),element('small',msg(description[db.name]),'db-description'));
+    const name=element('td');name.append(content('b',db.name),element('small',msg(description[db.name]||'db_local'),'db-description'));
     row.append(checkCell,name,element('td',db.exists&&!db.error?fmt(db.bytes+db.wal_bytes):msg('db_unavailable')),element('td',db.free_bytes!==undefined?fmt(db.free_bytes):'—'));
     if(db.error)name.append(element('small',db.error,'db-description'));body.append(row);
    }

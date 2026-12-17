@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-from cleaner.maintenance import DatabaseMaintenance, DATABASES
+from cleaner.maintenance import DatabaseMaintenance, DATABASES, OPTIONAL_DATABASES
 
 
 @contextmanager
@@ -40,6 +40,23 @@ class DatabaseMaintenanceTests(unittest.TestCase):
                 c.commit()
                 c.execute('DELETE FROM scratch')
     def tearDown(self): self.temp.cleanup()
+
+    def test_additional_stores_are_optional_and_compact_without_removing_rows(self):
+        self.assertEqual(len(self.service.inspect()['databases']),3)
+        for name in OPTIONAL_DATABASES:
+            path=self.home/name
+            path.parent.mkdir(exist_ok=True)
+            with database(path) as conn:
+                conn.execute('CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT)')
+                conn.execute("INSERT INTO settings VALUES('key','preserve')")
+        plan=self.service.plan(list(OPTIONAL_DATABASES))
+        self.assertTrue(all(e['optional'] and not e['logs_to_delete'] for e in plan['entries']))
+        self.assertTrue(all(r['status']=='success' for r in self.run_plan(plan)))
+        for name in OPTIONAL_DATABASES:
+            with database(self.home/name) as conn:
+                self.assertEqual(conn.execute('SELECT value FROM settings').fetchone()[0],'preserve')
+        with self.assertRaises(ValueError): self.service.plan(['sqlite/future.db'])
+        with self.assertRaises(ValueError): self.service.plan(['sqlite/../state_5.sqlite'])
     def run_plan(self, plan):
         self.service.start(plan['token'])
         deadline=time.monotonic()+10

@@ -11,7 +11,30 @@ import time
 import uuid
 
 DATABASES = ('thread_history_1.sqlite', 'logs_2.sqlite', 'state_5.sqlite')
+OPTIONAL_DATABASES = ('.codex-global-state.sqlite', 'queue_1.sqlite', 'turn_metadata_1.sqlite',
+                      'goals_1.sqlite', 'memories_1.sqlite', 'sqlite/codex.db',
+                      'sqlite/codex-dev.db', 'sqlite/codex-thread-summaries-dev.db')
+SUPPORTED = DATABASES + OPTIONAL_DATABASES
 HISTORY_TABLES = ('thread_turns', 'thread_items', 'thread_history_projection_state', 'thread_realtime_items')
+
+
+def checked_database(home, name):
+    """Only allow known databases and regular, private SQLite sidecars."""
+    if name not in SUPPORTED:
+        raise ValueError('Unsupported database')
+    home = home.resolve()
+    path = home / name
+    for part in (path.parent, path, *(Path(str(path) + suffix) for suffix in ('-wal', '-shm', '-journal'))):
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            continue
+        if (part.is_symlink() or getattr(info, 'st_file_attributes', 0) & 0x400
+                or (part != path.parent and (info.st_nlink != 1 or not part.is_file()))):
+            raise ValueError('Unsafe database path')
+    if path.resolve() != path:
+        raise ValueError('Database path is outside the data directory')
+    return path
 
 
 class DatabaseMaintenance:
@@ -22,13 +45,7 @@ class DatabaseMaintenance:
         self.progress = {'running': False, 'done': 0, 'total': 0, 'results': []}
 
     def path(self, name):
-        if name not in DATABASES:
-            raise ValueError('Unsupported database')
-        home = self.store.home.resolve()
-        path = home / name
-        if path.is_symlink() or path.resolve().parent != home:
-            raise ValueError('Database path is outside the data directory')
-        return path
+        return checked_database(self.store.home, name)
 
     @staticmethod
     @contextlib.contextmanager
@@ -61,18 +78,19 @@ class DatabaseMaintenance:
 
     def inspect(self):
         reports = []
-        for name in DATABASES:
-            path = self.path(name)
-            if not path.exists():
-                reports.append({'name': name, 'exists': False})
-                continue
+        for name in SUPPORTED:
             try:
+                path = self.path(name)
+                if not path.exists():
+                    if name in DATABASES: reports.append({'name': name, 'exists': False})
+                    continue
                 with self.connection(path) as c:
                     pages = c.execute('PRAGMA page_count').fetchone()[0]
                     page_size = c.execute('PRAGMA page_size').fetchone()[0]
                     free = c.execute('PRAGMA freelist_count').fetchone()[0]
                     tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                    report = {'name': name, 'exists': True, 'bytes': path.stat().st_size,
+                    report = {'name': name, 'exists': True, 'optional': name in OPTIONAL_DATABASES,
+                              'bytes': path.stat().st_size,
                               'wal_bytes': max(0, self.disk_bytes(path) - path.stat().st_size),
                               'logical_bytes': pages * page_size, 'free_bytes': free * page_size}
                     report.update(self.compaction_space(path))
@@ -93,14 +111,14 @@ class DatabaseMaintenance:
                                 counts[table] = sum(n for _, n in rows)
                             report.update(unmatched_sessions=len(missing), unmatched_records=counts)
                     reports.append(report)
-            except (OSError, sqlite3.Error) as e:
+            except (OSError, ValueError, sqlite3.Error) as e:
                 reports.append({'name': name, 'exists': True, 'error': str(e)})
         return {'databases': reports}
 
     def plan(self, names, log_days=None):
         if self.store.operation.locked() or (self.store.worker and self.store.worker.is_alive()):
             raise ValueError('Another cleanup or scan is running')
-        if not isinstance(names, list) or not names or any(name not in DATABASES for name in names):
+        if not isinstance(names, list) or not names or any(name not in SUPPORTED for name in names):
             raise ValueError('Select at least one supported database')
         names = list(dict.fromkeys(names))
         if log_days is not None and (type(log_days) is not int or log_days not in (0, 7, 30, 90)):
@@ -111,7 +129,7 @@ class DatabaseMaintenance:
         reports = {r['name']: r for r in self.inspect()['databases']}
         entries = []
         for name in names:
-            report = reports[name]
+            report = reports.get(name, {'exists': False})
             if not report['exists'] or report.get('error'):
                 raise ValueError(name + ': ' + report.get('error', 'Database not found'))
             entry = {**report, 'logs_to_delete': 0}

@@ -57,6 +57,27 @@ class RuntimeCleanupTests(unittest.TestCase):
     def old(self, name='codex.exe'):
         return self.file(self.runtime / 'bin' / name)
 
+    def test_home_programs_need_older_version_and_verified_successors(self):
+        sandbox = self.file(self.home / '.sandbox-bin/codex.exe')
+        plugin = self.home / 'plugins/.plugin-appserver'
+        for name in EXECUTABLES[:4]: self.file(plugin / name)
+        names = ['.sandbox-bin/codex.exe', 'plugins/.plugin-appserver']
+        def entries():
+            return {e['id']:e for e in self.service.inspect()['entries'] if e['id'] in names}
+        with patch('cleaner.runtimes.windows_version',return_value=None):
+            self.assertEqual([e['reason'] for e in entries().values()],['runtime_no_version']*2)
+        with patch('cleaner.runtimes.windows_version',side_effect=lambda p: (1,) if self.home in p.parents else (2,)):
+            self.assertTrue(all(e['allowed'] and not e['recommended'] for e in entries().values()))
+            plan = self.service.plan(names)
+            self.inventory['references'] = [{'source':'startup','value':str(plugin/'codex.exe')}]
+            self.assertTrue(self.execute(plan)['error'])
+            self.assertTrue(sandbox.exists())
+            self.inventory['references'] = []
+            self.file(plugin / 'extra.txt')
+            self.assertEqual(entries()[names[1]]['reason'],'runtime_unverified')
+            sandbox.write_bytes(self.current_codex.read_bytes())
+            self.assertEqual(entries()[names[0]]['reason'],'runtime_current')
+
     def entry(self, path):
         return next(entry for entry in self.service.inspect()['entries'] if entry['path'] == str(path))
 

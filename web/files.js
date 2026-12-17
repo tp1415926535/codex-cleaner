@@ -106,6 +106,7 @@
  function matches(){const query=$('filesSearch').value.toLocaleLowerCase(),filter=$('filesFilter').value;return (report?.entries||[]).filter(entry=>[entry.id,entry.name,entry.path||''].some(value=>value.toLocaleLowerCase().includes(query))&&(filter==='all'||filter==='recommended'&&entry.recommended||filter==='allowed'&&entry.allowed&&!entry.recommended||filter==='protected'&&!entry.allowed));}
  function controls(){
   const blocked=loading||planning||report?.complete===false||filesBusy||deleting||databaseBusy;
+  $('filesCoverage').disabled=blocked||!report?.coverage;
   $('filesReview').disabled=blocked||!chosen.size||!report;
   uiText($('filesReview'),msg(planning?'files_plan_building':'review_deletion'));
   $('filesReview').setAttribute('aria-busy',String(planning));
@@ -149,9 +150,9 @@
  function renderFolderNav(){
   layout();
   const list=$('filesNavItems');list.replaceChildren();folderButtons=new Map();if(!folderGrouped)return;
-  const folders=[...report.directories];
+  const folders=[...(report.coverage||report.directories)];
   const roots=report.entries.filter(entry=>!entry.id.includes('/'));
-  if(roots.length)folders.push({name:'.',bytes:roots.reduce((sum,entry)=>sum+entry.bytes,0),files:roots.reduce((sum,entry)=>sum+entry.files,0),issues:0});
+  if(!report.coverage&&roots.length)folders.push({name:'.',bytes:roots.reduce((sum,entry)=>sum+entry.bytes,0),files:roots.reduce((sum,entry)=>sum+entry.files,0),issues:0});
   // Keep groups navigable even if an older report lacks their inventory row.
   for(const group of folderGroups(report.entries))if(!folders.some(folder=>folder.name===group.key))folders.push({name:group.key,bytes:group.bytes,files:group.files,issues:0});
   folders.sort((a,b)=>b.bytes-a.bytes||a.name.localeCompare(b.name));
@@ -162,11 +163,65 @@
    const name=element('span',undefined,'nav-project-name'),icon=element('span',undefined,'folder-icon');icon.setAttribute('aria-hidden','true');
    name.append(icon,content('span',folderName(folder.name)));
    const meta=element('span',undefined,'nav-project-meta');meta.append(element('span',folder.pending?msg('files_checking'):msg('files_count',{count:folder.files})),element('span',folder.pending&&!folder.files?'—':fmt(folder.bytes)));
-   button.append(name,meta);if(folder.issues)button.append(element('small',msg('files_directory_issues',{count:folder.issues}),'nav-directory-issues'));
+   button.append(name,meta);
+   if(folder.purpose)button.append(element('small',msg('purpose_'+folder.purpose),'nav-purpose'));
+   if(folder.unknown?.length)button.append(element('small',msg('coverage_unknown_count',{count:folder.unknown.length,size:fmt(folder.unknown_bytes)}),'nav-unknown'));
+   if(folder.issues)button.append(element('small',msg('files_directory_issues',{count:folder.issues}),'nav-directory-issues'));
    button.onclick=()=>jumpToFolder(folder.name);list.append(button);folderButtons.set(folder.name,button);
   }
   if(!visible.length)list.append(element('p',msg('files_no_directories'),'nav-empty'));setActiveFolder(activeFolder);
  }
+ function renderCoverage(){
+  const rows=$('coverageRows'),query=$('coverageSearch').value.trim().toLocaleLowerCase();
+  rows.replaceChildren();
+  const folders=[...report.coverage].sort((a,b)=>b.bytes-a.bytes||a.name.localeCompare(b.name));
+  const unknown=folders.reduce((n,f)=>n+f.unknown.length,0),size=folders.reduce((n,f)=>n+f.unknown_bytes,0);
+  uiText($('coverageSummary'),msg('coverage_summary',{count:unknown,size:fmt(size),total:fmt(report.bytes)}));
+  for(const f of folders){
+   if($('coverageOnly').checked&&!f.unknown.length&&f.purpose!=='unknown')continue;
+   const match=[folderName(f.name),I18N.format('purpose_'+f.purpose)].some(v=>v.toLocaleLowerCase().includes(query));
+   const files=match?f.unknown:f.unknown.filter(item=>item.path.toLocaleLowerCase().includes(query));
+   if(!match&&!files.length)continue;
+   const detail=element('details'),head=element('summary'),title=element('span',undefined,'coverage-name');
+   title.append(content('b',folderName(f.name)),element('small',msg('purpose_'+f.purpose)));
+   head.append(title);
+   for(const [key,label] of [['bytes','coverage_total'],['recommended','files_only_suggested'],['manual','files_manual'],['protected','files_protected'],['unknown_bytes','coverage_unknown']]){
+    const stat=element('span',undefined,'coverage-'+key);
+    stat.append(element('small',msg(label)),content('b',fmt(f[key])));head.append(stat);
+   }
+   detail.append(head);
+   const info=element('div',undefined,'coverage-info');
+   info.append(element('span',msg('files_count',{count:f.files})));
+   if(f.issues)info.append(element('p',msg('files_directory_issues',{count:f.issues}),'warning'));
+   for(const [reason,n] of Object.entries(f.reasons)){
+    const line=element('p');line.append(element('span',msg('files_reason_'+reason)),content('b',fmt(n)));info.append(line);
+   }
+   if(files.length){
+    info.append(element('strong',msg('coverage_unknown_count',{count:f.unknown.length,size:fmt(f.unknown_bytes)})));
+    let shown=0;
+    const more=element('button',msg('coverage_more'));
+    function showMore(){
+     more.remove();
+     for(const file of files.slice(shown,shown+100)){
+      const line=content('p',file.path);line.append(content('b',fmt(file.bytes)));info.append(line);
+     }
+     shown+=100;if(shown<files.length)info.append(more);
+    }
+    more.onclick=showMore;
+    detail.ontoggle=()=>{if(detail.open&&!shown)showMore();};
+   }
+   detail.open=!!query||$('coverageOnly').checked;
+   detail.append(info);rows.append(detail);
+  }
+  if(!rows.childElementCount)rows.append(element('p',msg('files_no_directories'),'empty'));
+  rows.scrollTop=0;
+ }
+ $('filesCoverage').onclick=()=>{
+  $('coverageSearch').value='';$('coverageOnly').checked=false;
+  renderCoverage();$('coverageDialog').showModal();$('coverageSearch').focus();
+ };
+ $('coverageClose').onclick=()=>$('coverageDialog').close();
+ $('coverageSearch').oninput=$('coverageOnly').onchange=renderCoverage;
  function entryRow(entry,group){
   const row=element('tr',undefined,'file-entry'+(!entry.allowed?' blocked':chosen.has(entry.id)?' selected':'')+(group?' folder-child':''));
   row.dataset.fileId=entry.id;
@@ -340,7 +395,7 @@
  }
  window.addEventListener('cleaner-tab-change',event=>{if(event.detail==='files'&&(!report||report.home!==state?.home))inspect();});
  window.addEventListener('cleaner-state-change',()=>{if(activeTab==='files'&&(!report||report.home!==state?.home)&&!loading&&!filesBusy)inspect();});
- window.addEventListener('cleaner-language-change',()=>{render();if(browserReport)renderBrowser(browserReport);if(previewData)renderContent(previewData);});
+ window.addEventListener('cleaner-language-change',()=>{render();if($('coverageDialog').open&&report?.coverage)renderCoverage();if(browserReport)renderBrowser(browserReport);if(previewData)renderContent(previewData);});
  // State can arrive after the user switches to Files.
  setInterval(()=>{if(activeTab==='files'&&state?.home&&(!report||report.home!==state.home)&&!loading&&!filesBusy)inspect();controls();},1500);
  layout();controls();if(activeTab==='files'&&state?.home)inspect();progress();window.addEventListener('pagehide',save);

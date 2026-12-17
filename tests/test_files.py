@@ -1,6 +1,9 @@
 import json
 import base64
 import os
+import sqlite3
+import zipfile
+from contextlib import closing
 from pathlib import Path
 import tempfile
 import threading
@@ -110,11 +113,103 @@ class FileCleanupTests(unittest.TestCase):
             stamp = time.time() - (100-index) * 86400
             os.utime(path, (stamp, stamp))
         self.file('.sandbox-bin/codex.exe')
-        entries = {entry['id']: entry for entry in self.service.inspect()['entries']}
+        with patch('cleaner.runtimes.system_inventory', return_value={'complete': False}):
+            entries = {entry['id']: entry for entry in self.service.inspect()['entries']}
         self.assertTrue(entries['.sandbox-bin/codex-command-runner-old.exe']['recommended'])
         self.assertFalse(entries['.sandbox-bin/codex-command-runner-current.exe']['allowed'])
         self.assertFalse(entries['.sandbox-bin/codex-command-runner-recent.exe']['allowed'])
-        self.assertNotIn('.sandbox-bin/codex.exe', entries)
+        self.assertFalse(entries['.sandbox-bin/codex.exe']['allowed'])
+
+    def test_routed_sqlite_wal_blocks_artifact_and_broken_settings_fail_closed(self):
+        artifact = 'visualizations/' + str(uuid.uuid4())
+        file = self.file(artifact + '/report.html')
+        plan = self.service.plan([artifact])
+        with closing(sqlite3.connect(self.home / '.codex-global-state.sqlite')) as conn:
+            conn.execute('PRAGMA journal_mode=WAL')
+            conn.execute('CREATE TABLE settings(scope TEXT, key TEXT, value TEXT)')
+            conn.execute("INSERT INTO settings VALUES ('x','thread-tab-routes-v1:id',?)",
+                         (json.dumps({'routes':[{'path':file.as_uri()}]}),))
+            conn.commit()
+            self.assertEqual(self.service.inspect()['entries'][0]['reason'], 'referenced')
+            self.store.operation.acquire()
+            self.service._run(plan)
+            self.assertTrue(self.service.progress['error'])
+            self.assertTrue(file.exists())
+            conn.execute("UPDATE settings SET value='{'")
+            conn.commit()
+            self.assertEqual(self.service.inspect()['entries'][0]['reason'], 'references_unknown')
+            conn.execute("UPDATE settings SET key='unrelated'")
+            conn.commit()
+            self.assertTrue(self.service.inspect()['entries'][0]['allowed'])
+
+    def test_archive_verified_again_before_deletion_and_never_extracted(self):
+        base = 'tools/windows-uia/flaui-mcp-1.5.0'
+        name = base + '.zip'
+        file = self.file(base + '/tool.exe')
+        archive = self.home / name
+        def pack(member):
+            with zipfile.ZipFile(archive, 'w') as z: z.writestr(member, b'fixture')
+            os.utime(archive, (1_700_000_000,)*2)
+        for member in ('../tool.exe','/tool.exe','x:tool.exe','missing.exe'):
+            pack(member)
+            self.assertEqual(self.service.inspect()['entries'][0]['reason'], 'zip_unverified')
+        pack('tool.exe')
+        plan = self.service.plan([name])
+        self.assertFalse(plan['entries'][0]['recommended'])
+        file.write_bytes(b'changed')
+        self.store.operation.acquire()
+        self.service._run(plan)
+        self.assertTrue(self.service.progress['error'])
+        self.assertTrue(archive.exists())
+        file.write_bytes(b'fixture')
+        self.assertEqual(self.run_plan([name])['success'], 1)
+        self.assertTrue(file.exists())
+        self.assertFalse(archive.exists())
+
+    def test_windows_launchers_markers_and_manual_history(self):
+        launch = 'tmp/arg0-windows/codex-arg0Ab1234'
+        lock = self.file(launch+'/.lock')
+        self.file(launch+'/apply_patch.bat')
+        marker = 'computer-use-turn-ended/' + str(uuid.uuid4())
+        self.file(marker+'/'+str(uuid.uuid4()),content='')
+        other = self.file('computer-use-turn-ended/'+str(uuid.uuid4())+'/'+str(uuid.uuid4()))
+        manual = ['backups/skill-links/old.zip','node_repl/events.jsonl',
+                  'cache/bundled_plugin_exclusions/'+'a'*64+'.json','tools/windows-uia/config.before-uia-evaluation.toml']
+        for name in manual: self.file(name)
+        manual.append('cache/computer-use/interrupts/'+str(uuid.uuid4())+'/'+str(uuid.uuid4()))
+        self.file(manual[-1],content='')
+        recent = self.file('backups/skill-links/new.zip',old=False)
+        with patch('cleaner.files.probe_file',return_value='busy'):
+            with self.assertRaises(ValueError): self.service.plan([launch])
+        self.store.current.add(marker.split('/')[1])
+        with self.assertRaises(ValueError): self.service.plan([marker])
+        self.store.current.clear()
+        with patch('cleaner.files.probe_file',return_value='free'):
+            report = self.service.inspect()
+            self.assertEqual({e['id'] for e in report['entries'] if e['recommended']},{marker,launch})
+            self.assertEqual({e['id'] for e in report['entries'] if e['allowed'] and not e['recommended']},set(manual))
+            self.assertEqual(self.run_plan([launch,marker])['success'],2)
+        self.assertTrue(lock.exists() and recent.exists() and other.exists())
+        self.assertFalse((self.home / marker).exists())
+        self.file(launch+'/private.txt')
+        with self.assertRaises(ValueError): self.service.plan([launch])
+
+    def test_coverage_includes_root_unknown_paths_and_protection_reasons(self):
+        for name in ('auth.json','future.db','sessions/task.jsonl','cache/new/blob','new/sub/file',
+                     'cache/codex_apps_tools/a.json','config.toml.bak1','skills/test/SKILL.md'):
+            self.file(name)
+        self.file('cache/codex_apps_tools/new.json',old=False)
+        report = self.service.inspect()
+        rows = {row['name']:row for row in report['coverage']}
+        self.assertEqual(sum(row['bytes'] for row in rows.values()),report['bytes'])
+        for row in rows.values():
+            self.assertEqual(sum(row[k] for k in ('recommended','manual','protected','unknown_bytes')),row['bytes'])
+            self.assertEqual(sum(row['reasons'].values()),row['protected'])
+        self.assertEqual(rows['.']['unknown'][0]['path'],'future.db')
+        self.assertEqual(rows['new']['purpose'],'unknown')
+        self.assertIn('sessions',rows['sessions']['reasons'])
+        self.assertIn('recent',rows['cache']['reasons'])
+        with self.assertRaises(ValueError): self.service.plan(['new/sub/file'])
 
     def test_staging_coordination_lock_protects_temporary_directories(self):
         self.file('.tmp/plugins.sync.lock')

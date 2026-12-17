@@ -250,6 +250,37 @@ header .header-actions #language{margin-left:0}
 #filesNavSearch{flex:none;width:calc(100% - 8px);margin:0 4px 10px;padding:8px;font-size:12px}
 #filesNavItems{flex:1;min-height:0;overflow:auto;scrollbar-width:thin}
 .nav-directory-issues{display:block;margin:6px 0 0 26px;color:#a32e28;font-size:11px}
+.nav-purpose,.nav-unknown{display:block;margin:4px 0 0 26px;font-size:11px;line-height:1.45;color:#59707b;overflow-wrap:anywhere}
+.nav-unknown,.coverage-unknown_bytes b,.coverage-info strong{color:#93530e}
+#coverageDialog{width:min(1040px,95vw);height:min(800px,88dvh);max-height:90dvh;overflow:hidden;padding:20px}
+#coverageDialog[open]{display:flex;flex-direction:column}
+.coverage-head,.coverage-tools{display:flex;align-items:center;justify-content:space-between;gap:14px}
+.coverage-head h2{margin:0}
+#coverageSummary{font-size:13px;color:#516a76;line-height:1.6}
+.coverage-tools label{display:flex;align-items:center;gap:6px;white-space:nowrap;margin:0;font-size:13px}
+#coverageSearch{min-width:0;flex:1;margin:0}
+#coverageOnly{width:auto;margin:0}
+#coverageRows{overflow:auto;overscroll-behavior:contain;margin-top:14px;border-top:1px solid #dde6e9;min-height:0}
+#coverageRows details{border-bottom:1px solid #dde6e9;margin:0;padding:0}
+#coverageRows summary{display:grid;grid-template-columns:12px minmax(165px,2.5fr) repeat(5,minmax(0,1fr));align-items:center;gap:8px;cursor:pointer;padding:12px 10px;text-align:right;font-size:13px;font-variant-numeric:tabular-nums}
+#coverageRows summary::before{content:"›";font-size:19px;text-align:center;color:#52726d}
+#coverageRows details[open] summary::before{transform:rotate(90deg)}
+#coverageRows summary:hover,#coverageRows details[open] summary{background:#eef6f4}
+#coverageRows small{display:block;font-size:11px;color:#5e737f;line-height:1.5;font-weight:400}
+#coverageRows b{font-weight:600;overflow-wrap:anywhere}
+.coverage-name{text-align:left;overflow-wrap:anywhere}
+.coverage-recommended b{color:#187153}
+.coverage-info{font-size:12px;line-height:1.6;padding:10px 10px 12px 30px;color:#425e6d;background:#f8fafb}
+.coverage-info p{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin:5px 0;overflow-wrap:anywhere}
+.coverage-info b{flex:none}
+.coverage-info strong{display:block;margin-top:6px}
+@media(max-width:800px){
+ #coverageDialog{padding:12px}
+ #coverageRows summary{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;text-align:left;position:relative;padding-left:24px}
+ #coverageRows summary::before{position:absolute;left:6px;top:9px}
+ #coverageRows .coverage-name{grid-column:1/-1}
+ .coverage-info{padding-left:12px}
+}
 .files-workspace{display:flex;flex-direction:column;min-width:0;overflow:hidden}
 .files-workspace>.toolbar,.files-workspace>.filters,.files-workspace>footer{flex:none}
 .files-workspace .files-list{flex:1;min-height:0;max-height:none;overscroll-behavior:contain;position:relative}

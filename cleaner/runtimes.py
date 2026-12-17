@@ -13,6 +13,37 @@ HASH = re.compile(r'[0-9a-f]{16}')
 PRIMARY = 'codex-primary-runtime'
 PREVIOUS = re.compile(re.escape(PRIMARY) + r'\.previous-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
 INSTALL = re.compile(r'codex-runtime-install-[A-Za-z0-9]{6}')
+HOME_RUNTIME = 'home-runtime'
+PLUGIN_SERVER = 'plugins/.plugin-appserver'
+SANDBOX_PROGRAMS = ('.sandbox-bin/codex.exe', '.sandbox-bin/codex-command-runner.exe')
+
+
+def windows_version(path):
+    """Read the fixed PE file version as data, without invoking the program."""
+    if os.name != 'nt': return None
+    import ctypes as ct
+    api = ct.WinDLL('version')
+    size = api.GetFileVersionInfoSizeW(str(path), None)
+    if not 0 < size <= 1024 * 1024: return None
+    data = ct.create_string_buffer(size)
+    if not api.GetFileVersionInfoW(str(path), 0, size, data): return None
+    info, length = ct.POINTER(ct.c_uint32)(), ct.c_uint()
+    if not api.VerQueryValueW(data, '\\', ct.byref(info), ct.byref(length)): return None
+    if length.value < 52 or info[0] != 0xFEEF04BD: return None
+    version = (info[2] >> 16, info[2] & 65535, info[3] >> 16, info[3] & 65535)
+    return version if any(version) else None
+
+
+def home_program_check(file, successors):
+    """A versionless program at a fixed launcher path may still be required."""
+    if not successors: return 'runtime_unverified'
+    if any(file.stat().st_size == p.stat().st_size and digest(file) == digest(p) for p in successors):
+        return 'runtime_current'
+    version = windows_version(file)
+    versions = [windows_version(p) for p in successors]
+    if not version or not all(versions): return 'runtime_no_version'
+    if version >= min(versions): return 'runtime_current'
+    return ''
 
 
 def primary_runtime_sources(home):
@@ -220,10 +251,15 @@ def audit_runtimes(home, sources, cli, days=7):
             problem = ''
             try:
                 primary = source.get('layout') == 'primary-cache'
+                internal = source.get('layout') == HOME_RUNTIME
                 files = [] if primary and target == PRIMARY else list(path.rglob('*')) if path.is_dir() else [path]
                 executables = [] if primary else [file for file in files if file.is_file() and file.name in EXECUTABLES]
                 if primary:
                     problem = primary_runtime_check(source['root'], target, files, time.time() - days * 86400)
+                elif internal and target == PLUGIN_SERVER:
+                    if (not path.is_dir() or len(files) != len(EXECUTABLES[:4])
+                            or set(files) != {path / name for name in EXECUTABLES[:4]} or len(executables) != len(files)):
+                        problem = 'runtime_unverified'
                 elif target.startswith('bin/') and path.is_dir() and any(file.name not in EXECUTABLES for file in files):
                     problem = 'runtime_unverified'
                 if not primary and not executables: problem = 'runtime_unverified'
@@ -235,6 +271,7 @@ def audit_runtimes(home, sources, cli, days=7):
                     successors = replacements.get(file.name, [])
                     if any(normalized(file) == normalized(successor) for successor in successors): problem = 'runtime_current'
                     elif not successors and not problem: problem = 'runtime_unverified'
+                    elif internal and not problem: problem = home_program_check(file, successors)
                     if any(not p.get('ExecutablePath') and p.get('Name', '').casefold() == file.name.casefold()
                            for p in inventory.get('processes', [])) and not problem: problem = 'runtime_unknown'
                 for value in inventory.get('paths', []):

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import stat as stat_types
 from bisect import bisect_left
@@ -14,10 +15,15 @@ import threading
 import time
 import uuid
 from collections import deque
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 from .activity import probe_file
 from .desktop import PREFIX, desktop_sources, desktop_running, resolve_desktop
-from .runtimes import audit_runtimes
+from .coverage import summarize
+from .maintenance import checked_database, DatabaseMaintenance
+from .residue import ARG0, BACKUP, INTERRUPT, MARKER, TOOL_ZIP, matches_installation
+from .runtimes import HOME_RUNTIME, PLUGIN_SERVER, SANDBOX_PROGRAMS, audit_runtimes
 
 IMAGE_TYPES = {'.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
                '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp', '.ico': 'image/x-icon'}
@@ -275,6 +281,9 @@ class FileCleanup:
                 for child in value: visit(child)
             elif isinstance(value, str) and len(value) < 4096:
                 try:
+                    if value.lower().startswith('file:'):
+                        uri = urlsplit(value)
+                        value = url2pathname(uri.path)
                     path = Path(value).expanduser()
                     if not path.is_absolute(): return
                     resolved = normal_path(path)
@@ -290,8 +299,9 @@ class FileCleanup:
                         visit_routes(child)
         for name in ('config.toml', '.codex-global-state.json'):
             path = home / name
-            if not path.exists(): continue
             try:
+                if not path.exists(): continue
+                if linked(path): raise ValueError('Linked settings file')
                 text = path.read_text(encoding='utf-8')
                 if name.endswith('.json'):
                     # Past permission grants and writable-root lists are not open-file references.
@@ -303,7 +313,17 @@ class FileCleanup:
                     except ImportError:
                         # Python 3.10: retain temp/cache directories if TOML cannot be parsed.
                         reliable = False
-            except (OSError, ValueError): reliable = False
+            except (OSError, ValueError, RecursionError): reliable = False
+        try:
+            db = checked_database(home, '.codex-global-state.sqlite')
+            if db.exists():
+                with DatabaseMaintenance.connection(db) as conn:
+                    for (raw,) in conn.execute("SELECT value FROM settings WHERE key GLOB 'thread-tab-routes-v1:*'"):
+                        routes = json.loads(raw)
+                        if not isinstance(routes, (dict, list)): raise ValueError('Invalid tab routes')
+                        visit(routes)
+        except (OSError, sqlite3.Error, ValueError, TypeError, RecursionError):
+            reliable = False
         return references, reliable
 
     def _scan(self, days, inventory=None, runtime_checks=True, runtime_ids=None):
@@ -311,7 +331,8 @@ class FileCleanup:
         home = normal_path(self.store.home)
         manifest, issues, folders = self._inventory(home) if inventory is None else inventory
         names = sorted(manifest)
-        references, reliable = self._references(home)
+        # Partial streaming snapshots cannot authorize deletion.
+        references, reliable = self._references(home) if runtime_checks else (set(), False)
         cutoff = time.time() - days * 86400
         entries, members = [], {}
         staging_busy = any(probe_file(home / name) in ('busy', 'unknown') for name in manifest
@@ -342,10 +363,10 @@ class FileCleanup:
             elif runtime: problem = 'current_runtime'
             elif blocked: problem = blocked
             elif relative.startswith('.tmp/') and staging_busy: problem = 'active'
-            elif reason in ('temporary', 'cache') and not reliable: problem = 'references_unknown'
+            elif not source and not reliable and reason != 'old_log': problem = 'references_unknown'
             elif retention and max(stat[1] for stat in paths.values()) / 1e9 >= cutoff: problem = 'recent'
             # Arg0 directories are coordinated by lock files, even when their scripts look stale.
-            if relative.startswith('tmp/arg0/'):
+            if relative.startswith(('tmp/arg0/', 'tmp/arg0-windows/')):
                 for name in manifest:
                     if name.startswith(relative + '/') and name.endswith('.lock') and probe_file(home / name) in ('busy', 'unknown'):
                         problem = 'active'
@@ -359,11 +380,35 @@ class FileCleanup:
                              kind=source['kind'])
             entries.append(entry); members[relative] = paths
         # Logs and failed atomic state writes are disposable; config/state files are retained.
-        for name in manifest:
+        marker_groups = {}
+        arguments = {}
+        for name, info in manifest.items():
             if re.fullmatch(r'\.sandbox/sandbox\.\d{4}-\d{2}-\d{2}\.log', name): add(name, 'old_log', True)
             elif re.fullmatch(r'\.\.codex-global-state\.json(?:\.bak)?\.tmp-[^/]+', name): add(name, 'temporary', True)
             elif '/' not in name and name.startswith('config.toml.bak'): add(name, 'backup', retention=False)
             elif name.startswith('ambient-suggestions/') and name.endswith('.json'): add(name, 'cache', True)
+            elif re.fullmatch(r'cache/bundled_plugin_exclusions/[0-9a-f]{64}\.json', name): add(name, 'cache')
+            elif BACKUP.fullmatch(name) or name == 'tools/windows-uia/config.before-uia-evaluation.toml':
+                add(name, 'saved_backup')
+            elif name == 'node_repl/events.jsonl': add(name, 'node_history')
+            elif TOOL_ZIP.fullmatch(name):
+                verified = (runtime_checks and (runtime_ids is None or name in runtime_ids)
+                            and name not in issues and matches_installation(home / name))
+                add(name, 'tool_zip', blocked='' if verified else 'zip_unverified')
+            elif INTERRUPT.fullmatch(name) and not info[0]:
+                add(name, 'interrupt_marker')
+            elif name.startswith('computer-use-turn-ended/'):
+                # Only whole groups of empty, well-formed task markers are disposable.
+                group = '/'.join(name.split('/')[:2])
+                marker_groups[group] = marker_groups.get(group, True) and bool(MARKER.fullmatch(name)) and not info[0]
+            elif name.startswith('tmp/arg0-windows/'):
+                group = '/'.join(name.split('/')[:3])
+                arguments.setdefault(group, set()).add(name[len(group)+1:])
+        for group, valid in marker_groups.items():
+            if valid: add(group, 'ended_marker', True)
+        for group, files in arguments.items():
+            if ARG0.fullmatch(group) and files <= {'.lock', 'apply_patch.bat', 'applypatch.bat'}:
+                add(group, 'temporary', True)
         runners = sorted((name for name in manifest if re.fullmatch(r'\.sandbox-bin/codex-command-runner-[^/]+\.exe', name)),
                          key=lambda name: manifest[name][1], reverse=True)
         version = self.store.cli.get('version', '').removeprefix('codex-cli ')
@@ -395,14 +440,24 @@ class FileCleanup:
                 artifacts.add('/'.join(parts[:index+1])); break
         for name in sorted(artifacts): add(name, 'artifact', retention=False)
         sources = desktop_sources(home)
-        audit_sources = sources
+        audit_sources = dict(sources)
+        programs = [name for name in SANDBOX_PROGRAMS if name in manifest]
+        if any(name.startswith(PLUGIN_SERVER + '/') for name in manifest): programs.append(PLUGIN_SERVER)
+        candidates = [p for p in programs if not any(q == p or q.startswith(p + '/') for q in issues)]
+        if candidates:
+            audit_sources[HOME_RUNTIME] = {'root': home, 'kind': 'runtime', 'layout': HOME_RUNTIME, 'targets': candidates}
         if runtime_ids is not None:
             selected = set(runtime_ids)
             audit_sources = {key: {**source, 'targets': [target for target in source['targets']
-                             if PREFIX + key + '/' + target in selected]}
-                             for key, source in sources.items() if source['kind'] == 'runtime'}
+                             if (target if key == HOME_RUNTIME else PREFIX + key + '/' + target) in selected]}
+                             for key, source in audit_sources.items() if source['kind'] == 'runtime'}
             audit_sources = {key: source for key, source in audit_sources.items() if source['targets']}
         runtimes = audit_runtimes(home, audit_sources, self.store.cli, days=days) if runtime_checks else {}
+        for target in programs:
+            check = runtimes.get((HOME_RUNTIME, target), {'reason': 'runtime_unknown', 'checks': []})
+            add(target, 'runtime_unused', blocked=check['reason'])
+            if entries and entries[-1]['id'] == target:
+                entries[-1].update(kind='runtime', checks=check['checks'])
         cache_state = desktop_running() if any(source['kind'] == 'cache' for source in sources.values()) else False
         for key, source in sources.items():
             prefix = PREFIX + key + '/'
@@ -430,6 +485,8 @@ class FileCleanup:
         entries.sort(key=lambda entry: (not entry['recommended'], not entry['allowed'], -entry['bytes'], entry['id']))
         report = {'home': str(self.store.home.resolve()), 'days': days, 'entries': entries, 'directories': folders,
                   'bytes': sum(stat[0] for stat in manifest.values()), 'scanned_at': time.time()}
+        if runtime_checks and runtime_ids is None:
+            report['coverage'] = summarize(manifest, issues, folders, entries, members)
         return report, members
 
     def inspect(self, days=7):

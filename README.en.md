@@ -116,6 +116,12 @@ Open **Database maintenance** at the top of the page to inspect database size an
 | `thread_history_1.sqlite` | Conversation turns, messages, and history indexes |
 | `state_5.sqlite` | Session metadata, projects, and related state |
 | `logs_2.sqlite` | Codex runtime diagnostic logs |
+| `.codex-global-state.sqlite` | Desktop settings and tabs |
+| `queue_1.sqlite`, `turn_metadata_1.sqlite` | Task queue and turn metadata |
+| `goals_1.sqlite`, `memories_1.sqlite` | Goals and memory index |
+| `sqlite/codex.db`, `sqlite/codex-dev.db`, `sqlite/codex-thread-summaries-dev.db` | Local app data and thread summaries |
+
+The eight additional databases appear when present and start unselected. They support space reclamation only. Only `logs_2.sqlite` supports deleting records by age. Unknown databases, linked files and linked sidecars are excluded from maintenance.
 
 ### Deleting records versus reclaiming space
 
@@ -135,6 +141,17 @@ Maintenance preserves existing sessions and history. It does not delete a histor
 Compaction requires temporary disk space. The tool reports database contention, insufficient space, or failed checks. Maintenance can be stopped, but committed log deletions are not rolled back. Maintenance, session deletion, and scanning cannot run concurrently.
 
 ## FAQ
+
+### How much space does each folder use?
+
+Open **Storage breakdown** after File cleanup completes its scan. Root files, top-level folders and external desktop data show totals split into recommended, manual, protected and unknown files. Expand a row for protection reasons and unknown paths. Search by purpose or path, or filter to unknown items. Links and read failures are reported separately. Use Sessions and Database maintenance for files protected by those tools.
+
+The cleaner reads tab routes from both legacy JSON and SQLite settings. It protects open outputs and keeps affected candidates when reference checks fail.
+
+- Expired empty task completion markers and recognized `tmp/arg0-windows` launch scripts can be recommended. Active tasks, busy directories and locks are retained.
+- Old skill link backups, tool configuration backups, Node REPL events, plugin exclusion caches and empty interrupt markers require manual selection.
+- Known versioned Windows UI MCP installers under `tools/windows-uia` are compared byte for byte to the extracted installation. Only matching archives past retention are eligible for manual removal.
+- Unversioned executable names in `.sandbox-bin` and the `plugins/.plugin-appserver` bundle require process, configuration and launch checks, plus verified deployed replacements matching the installed package with a higher file version. Missing versions, incomplete bundles, references or failed checks block removal. Eligible copies require manual selection. Checks repeat at planning and execution.
 
 ### How do I clean caches, temporary files, and generated outputs?
 
